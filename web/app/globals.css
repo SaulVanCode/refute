@@ -1,0 +1,79 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
+      Consolas, monospace;
+  }
+
+  body {
+    background: #0a0a0a;
+    color: #e5e5e5;
+  }
+
+  ::selection {
+    background: #22c55e;
+    color: #000;
+  }
+}
+
+@layer components {
+  .btn-gauntlet {
+    @apply relative overflow-hidden border-2 border-white px-8 py-4 text-lg font-bold uppercase tracking-widest text-white transition-all duration-200;
+  }
+
+  .btn-gauntlet:hover {
+    @apply bg-white text-black;
+  }
+
+  .btn-gauntlet:active {
+    @apply scale-95;
+  }
+
+  .btn-gauntlet:disabled {
+    @apply cursor-not-allowed border-neutral-600 text-neutral-600;
+  }
+
+  .btn-gauntlet:disabled:hover {
+    @apply bg-transparent text-neutral-600;
+  }
+
+  .level-dot {
+    @apply flex h-10 w-10 items-center justify-center border text-sm font-bold;
+  }
+
+  .level-dot-pass {
+    @apply border-survived text-survived;
+  }
+
+  .level-dot-fail {
+    @apply border-refuted text-refuted bg-refuted/10;
+  }
+
+  .level-dot-pending {
+    @apply border-neutral-700 text-neutral-700;
+  }
+
+  .level-dot-active {
+    @apply border-processing text-processing animate-pulse;
+  }
+
+  .status-badge {
+    @apply inline-block border px-3 py-1 text-xs font-bold uppercase tracking-wider;
+  }
+}
+
+@keyframes scan {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(100%);
+  }
+}
+
+.scan-line {
+  animation: scan 2s linear infinite;
+}
