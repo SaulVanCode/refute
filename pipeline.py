@@ -3,27 +3,32 @@
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 
 import anthropic
-import psycopg
 
 MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-4-20250514")
-DATABASE_URL = os.environ["DATABASE_URL"]
+DB_PATH = os.environ.get("DB_PATH", "refute.db")
 
 
 def get_client() -> anthropic.AsyncAnthropic:
     return anthropic.AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
 
+def _db_connect():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def _update_db(conjecture_id: int, **fields):
-    """Synchronous DB update (called from async context via to_thread if needed)."""
-    with psycopg.connect(DATABASE_URL) as conn:
-        sets = ", ".join(f"{k} = %({k})s" for k in fields)
-        fields["id"] = conjecture_id
-        conn.execute(f"UPDATE conjectures SET {sets} WHERE id = %(id)s", fields)
+    with _db_connect() as conn:
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [conjecture_id]
+        conn.execute(f"UPDATE conjectures SET {sets} WHERE id = ?", vals)
 
 
 async def update_db(conjecture_id: int, **fields):
@@ -54,7 +59,6 @@ def extract_json(text: str) -> dict:
                     return json.loads(block)
                 except json.JSONDecodeError:
                     continue
-    # Try the whole text
     start = text.find("{")
     end = text.rfind("}") + 1
     if start >= 0 and end > start:
@@ -66,18 +70,17 @@ def extract_json(text: str) -> dict:
 
 
 async def append_level_result(conjecture_id: int, level: int, result: dict):
-    """Append a level result to the JSONB array and update level_reached."""
-
     def _do():
-        with psycopg.connect(DATABASE_URL) as conn:
+        with _db_connect() as conn:
+            row = conn.execute(
+                "SELECT level_results FROM conjectures WHERE id = ?", (conjecture_id,)
+            ).fetchone()
+            current = json.loads(row["level_results"] or "[]") if row else []
+            current.append({"level": level, **result})
             conn.execute(
-                """UPDATE conjectures
-                   SET level_results = level_results || %s::jsonb,
-                       level_reached = %s
-                   WHERE id = %s""",
-                (json.dumps([{"level": level, **result}]), level, conjecture_id),
+                "UPDATE conjectures SET level_results = ?, level_reached = ? WHERE id = ?",
+                (json.dumps(current), level, conjecture_id),
             )
-
     await asyncio.to_thread(_do)
 
 
@@ -153,8 +156,8 @@ Write ONLY the Python code, no markdown fences, no explanation. The code must be
                 code = block
                 break
 
-    # Execute in subprocess with timeout
     result = {"counterexample_found": False, "counterexample": None, "code_used": code[:2000], "n_tested": 0, "reason": ""}
+    tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
             f.write(code)
@@ -164,12 +167,9 @@ Write ONLY the Python code, no markdown fences, no explanation. The code must be
         proc = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, tmp_path],
-            capture_output=True,
-            text=True,
-            timeout=30,
+            capture_output=True, text=True, timeout=30,
         )
         output = proc.stdout.strip()
-        # Find last JSON line
         for line in reversed(output.split("\n")):
             line = line.strip()
             if line.startswith("{"):
@@ -183,14 +183,15 @@ Write ONLY the Python code, no markdown fences, no explanation. The code must be
         if proc.returncode != 0 and not result.get("reason"):
             result["reason"] = f"Script error: {proc.stderr[:500]}"
     except subprocess.TimeoutExpired:
-        result["reason"] = "Script timed out after 30s"
+        result["reason"] = "Script timed out after 30s (no counterexample in time limit)"
     except Exception as e:
         result["reason"] = f"Execution error: {str(e)[:300]}"
     finally:
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
     passed = not result.get("counterexample_found", False)
     return passed, result
@@ -225,7 +226,7 @@ Conjecture: {text}
 This conjecture survived all 5 levels of automated refutation:
 {summary}
 
-Write a single, self-contained prompt (no preamble) that:
+Write a single, self-contained prompt (no preamble, no "here is a prompt" — just the prompt itself) that:
 1. States the conjecture precisely
 2. Summarizes what attacks already failed
 3. Asks the AI to find deeper counterexamples, structural weaknesses, or connections to known impossibility results
@@ -252,7 +253,7 @@ async def run_pipeline(conjecture_id: int, text: str) -> dict:
         try:
             passed, result = await level_fn(text)
         except Exception as e:
-            result = {"error": str(e)[:500]}
+            result = {"error": str(e)[:500], "reason": f"Infrastructure error: {str(e)[:200]}"}
             passed = True  # Don't refute on infrastructure errors
 
         await append_level_result(conjecture_id, level_num, result)
@@ -270,16 +271,16 @@ async def run_pipeline(conjecture_id: int, text: str) -> dict:
     # Survived all levels — generate attack prompt
     try:
         def _get_results():
-            with psycopg.connect(DATABASE_URL) as conn:
+            with _db_connect() as conn:
                 row = conn.execute(
-                    "SELECT level_results FROM conjectures WHERE id = %s", (conjecture_id,)
+                    "SELECT level_results FROM conjectures WHERE id = ?", (conjecture_id,)
                 ).fetchone()
-                return row[0] if row else []
+                return json.loads(row["level_results"] or "[]") if row else []
 
         level_results = await asyncio.to_thread(_get_results)
         attack = await generate_attack_prompt(text, level_results)
     except Exception:
-        attack = f"Please try to refute this conjecture: {text}"
+        attack = f"Please try to refute this conjecture:\n\n{text}"
 
     await update_db(conjecture_id, status="survived", attack_prompt=attack)
     return {"status": "survived", "levels_passed": 5}
