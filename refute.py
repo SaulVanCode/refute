@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
 """
-REFUTE — Open Conjecture Mining
+REFUTE — Local Conjecture Ledger
 
-Submit a conjecture. If it survives, you earn coins.
-That's it. No UI. Just an API.
+Runs on your 4090 via Ollama. No API costs. Just a ledger of conjectures
+and their refutation results, ranked by how far they got.
 
-Usage:
-    curl -X POST localhost:8000/submit \
-         -H "Content-Type: application/json" \
-         -d '{"text": "your conjecture", "miner": "your_name"}'
-
-Response:
-    {"id": 1, "status": "survived", "level": 4, "coins": 50, "reason": null}
-    {"id": 2, "status": "refuted", "level": 1, "coins": 0, "reason": "This is Euclid's theorem"}
-
-Leaderboard:
-    curl localhost:8000/leaderboard
-
-All conjectures:
-    curl localhost:8000/conjectures
+Start:  python refute.py
+Mine:   python miner.py
+UI:     localhost:8000
 """
 
 import asyncio
@@ -28,74 +17,56 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import httpx
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-# ── Load .env ─────────────────────────────────────────────────────────
-env_file = Path(__file__).resolve().parent / ".env"
-if env_file.exists():
-    for line in env_file.read_text().splitlines():
-        if "=" in line and not line.startswith("#"):
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
-
-import anthropic
-
-MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-4-20250514")
+# ── Config ────────────────────────────────────────────────────────────
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:32b-instruct-q4_K_M")
 DB_PATH = os.environ.get("DB_PATH", "refute.db")
-
-# ── Coin rewards per level survived ───────────────────────────────────
-COINS = {0: 0, 1: 1, 2: 5, 3: 15, 4: 30, 5: 50}  # level: coins
-# Level 5 = survived everything
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conjectures (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     text TEXT NOT NULL,
-    miner TEXT DEFAULT 'anon',
+    source TEXT DEFAULT 'manual',
     status TEXT DEFAULT 'pending',
     level INTEGER DEFAULT 0,
-    coins INTEGER DEFAULT 0,
     reason TEXT,
     levels_json TEXT DEFAULT '[]',
     attack_prompt TEXT,
     created_at TEXT
 );
-
-CREATE TABLE IF NOT EXISTS miners (
-    name TEXT PRIMARY KEY,
-    total_coins INTEGER DEFAULT 0,
-    submissions INTEGER DEFAULT 0,
-    survived INTEGER DEFAULT 0,
-    best_level INTEGER DEFAULT 0
-);
 """
 
 
-# ── DB ────────────────────────────────────────────────────────────────
 def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-# ── Claude ────────────────────────────────────────────────────────────
-def get_client():
-    return anthropic.AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-
-
+# ── Ollama ────────────────────────────────────────────────────────────
 async def ask(prompt, system="You are a rigorous mathematician. Reply ONLY with valid JSON."):
-    client = get_client()
-    resp = await client.messages.create(
-        model=MODEL, max_tokens=2048, system=system,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    text = resp.content[0].text.strip()
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(f"{OLLAMA_URL}/api/chat", json={
+            "model": OLLAMA_MODEL,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        })
+        resp.raise_for_status()
+        text = resp.json()["message"]["content"].strip()
+
     # Extract JSON
     if "```" in text:
         for block in text.split("```"):
@@ -116,67 +87,51 @@ async def ask(prompt, system="You are a rigorous mathematician. Reply ONLY with 
     return {"error": text[:300]}
 
 
-# ── Pipeline (inline, simple) ─────────────────────────────────────────
+async def ask_raw(prompt, system="You are a rigorous mathematician."):
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(f"{OLLAMA_URL}/api/chat", json={
+            "model": OLLAMA_MODEL,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        })
+        resp.raise_for_status()
+        return resp.json()["message"]["content"].strip()
 
+
+# ── Pipeline ──────────────────────────────────────────────────────────
 async def level_0(text):
-    """Is it a real conjecture?"""
-    r = await ask(f"""Is this a precise, falsifiable mathematical conjecture with clear variables and domain?
-
-"{text}"
-
-Reply JSON: {{"pass": bool, "reason": str}}""")
-    return r.get("pass", False), r.get("reason", "")
+    r = await ask(f'Is this a precise, falsifiable mathematical conjecture with clear variables and domain?\n\n"{text}"\n\nReply JSON: {{"pass": bool, "reason": str}}')
+    return r.get("pass", False), r.get("reason", str(r))
 
 
 async def level_1(text):
-    """Is it trivial?"""
-    r = await ask(f"""Is this conjecture trivially true/false, or provable in under 5 lines?
-
-"{text}"
-
-Reply JSON: {{"trivial": bool, "known_as": str_or_null, "reason": str}}""")
-    return not r.get("trivial", True), r.get("reason", r.get("known_as", ""))
+    r = await ask(f'Is this conjecture trivially true/false, or provable in under 5 lines? Is it a known theorem?\n\n"{text}"\n\nReply JSON: {{"trivial": bool, "known_as": null, "reason": str}}')
+    return not r.get("trivial", True), r.get("reason", r.get("known_as", str(r)))
 
 
 async def level_2(text):
-    """Is it a known conjecture/theorem?"""
-    r = await ask(f"""Is this equivalent to a known conjecture or theorem? If it's been proven, say so.
-
-"{text}"
-
-Reply JSON: {{"known": bool, "name": str_or_null, "reason": str}}""")
-    return not r.get("known", True), r.get("reason", r.get("name", ""))
+    r = await ask(f'Is this equivalent to a known conjecture or proven theorem?\n\n"{text}"\n\nReply JSON: {{"known": bool, "name": null, "reason": str}}')
+    return not r.get("known", True), r.get("reason", r.get("name", str(r)))
 
 
 async def level_3(text):
-    """Brute force counterexample search."""
-    r = await ask(f"""Write a self-contained Python script (stdlib only + math/random) that searches for a counterexample to:
-
-"{text}"
-
-Print ONLY one JSON line: {{"found": bool, "counterexample": str_or_null, "n_tested": int, "reason": str}}""")
-
-    # If ask() failed to parse, r might have error
-    if "error" in r:
-        return True, "Could not generate test code"
-
-    # The response should be code, not JSON - re-ask with raw response
-    code_resp = await get_client().messages.create(
-        model=MODEL, max_tokens=2048,
-        system="Write ONLY Python code. No markdown fences. No explanation.",
-        messages=[{"role": "user", "content": f'Write a Python script to find counterexamples to: "{text}"\nPrint one JSON line: {{"found": bool, "counterexample": str_or_null, "n_tested": int, "reason": str}}'}],
+    code = await ask_raw(
+        f'Write a self-contained Python script (stdlib + math/random only) that searches for a counterexample to:\n\n"{text}"\n\nPrint one JSON line: {{"found": bool, "counterexample": null, "n_tested": int, "reason": str}}\n\nWrite ONLY Python code, no markdown, no explanation.',
+        system="Write ONLY Python code. No markdown fences."
     )
-    code = code_resp.content[0].text.strip()
     if "```" in code:
         for block in code.split("```"):
             block = block.strip()
             if block.startswith("python"):
                 block = block[6:].strip()
-            if ("import" in block or "print" in block) and len(block) > 50:
+            if ("import" in block or "print" in block) and len(block) > 30:
                 code = block
                 break
 
-    result = {"found": False, "reason": "no counterexample found"}
+    result = {"found": False, "reason": "no counterexample"}
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
@@ -194,88 +149,61 @@ Print ONLY one JSON line: {{"found": bool, "counterexample": str_or_null, "n_tes
                 except json.JSONDecodeError:
                     continue
     except subprocess.TimeoutExpired:
-        result["reason"] = "30s timeout, no counterexample found"
+        result["reason"] = "30s timeout, no counterexample"
     except Exception as e:
         result["reason"] = str(e)[:200]
     finally:
         if tmp:
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
+            try: os.unlink(tmp)
+            except: pass
 
-    return not result.get("found", False), result.get("reason", result.get("counterexample", ""))
+    return not result.get("found", False), result.get("reason", "")
 
 
 async def level_4(text):
-    """Deep semantic attack."""
-    r = await ask(f"""This conjecture survived parsing, triviality, duplicate detection, and brute-force search. Try HARD to break it.
-
-"{text}"
-
-Consider: hidden assumptions, degenerate cases, asymptotic behavior, connections to known impossibilities.
-
-Reply JSON: {{"broken": bool, "attack": str_or_null, "confidence": float, "reason": str}}""")
-    return not r.get("broken", True), r.get("reason", r.get("attack", ""))
+    r = await ask(f'This conjecture survived parsing, triviality, duplicate detection, and brute-force counterexample search. Try HARD to break it.\n\n"{text}"\n\nConsider: hidden assumptions, degenerate cases, asymptotic behavior, known impossibilities.\n\nReply JSON: {{"broken": bool, "attack": null, "reason": str}}')
+    return not r.get("broken", True), r.get("reason", r.get("attack", str(r)))
 
 
-async def generate_prompt(text, results):
-    r = await get_client().messages.create(
-        model=MODEL, max_tokens=1024,
-        system="Write a single prompt (no preamble) for stress-testing this conjecture in another AI.",
-        messages=[{"role": "user", "content": f"Conjecture: {text}\n\nSurvived these levels:\n{json.dumps(results)[:2000]}\n\nWrite the attack prompt:"}],
-    )
-    return r.content[0].text.strip()
-
-
-LEVELS = [
-    (0, "parse", level_0),
-    (1, "trivial", level_1),
-    (2, "duplicate", level_2),
-    (3, "counterexample", level_3),
-    (4, "semantic", level_4),
-]
+LEVELS = [(0, "parse", level_0), (1, "trivial", level_1), (2, "duplicate", level_2), (3, "counterexample", level_3), (4, "semantic", level_4)]
 
 
 async def run(cid, text):
     results = []
-    final_level = 0
+    with db() as conn:
+        conn.execute("UPDATE conjectures SET status='processing' WHERE id=?", (cid,))
 
     for lvl, name, fn in LEVELS:
         try:
             passed, reason = await fn(text)
         except Exception as e:
-            passed, reason = True, f"infra error: {str(e)[:100]}"
+            passed, reason = True, f"error: {str(e)[:100]}"
 
-        results.append({"level": lvl, "name": name, "passed": passed, "reason": reason})
-        final_level = lvl
+        results.append({"level": lvl, "name": name, "passed": passed, "reason": reason[:300]})
 
         if not passed:
-            coins = COINS.get(lvl, 0)
             with db() as conn:
                 conn.execute(
-                    "UPDATE conjectures SET status='refuted', level=?, coins=?, reason=?, levels_json=? WHERE id=?",
-                    (lvl, coins, reason[:500], json.dumps(results), cid),
+                    "UPDATE conjectures SET status='refuted', level=?, reason=?, levels_json=? WHERE id=?",
+                    (lvl, reason[:500], json.dumps(results), cid),
                 )
-            return {"status": "refuted", "level": lvl, "coins": coins, "reason": reason[:200]}
+            return {"status": "refuted", "level": lvl, "reason": reason[:200]}
 
-    # Survived all!
-    coins = COINS[5]
+    # Survived
     try:
-        attack = await generate_prompt(text, results)
-    except Exception:
+        attack = await ask_raw(f"Write a prompt to stress-test this conjecture in another AI:\n\n{text}\n\nResults: {json.dumps(results)[:1500]}")
+    except:
         attack = f"Try to refute: {text}"
 
     with db() as conn:
         conn.execute(
-            "UPDATE conjectures SET status='survived', level=5, coins=?, levels_json=?, attack_prompt=? WHERE id=?",
-            (coins, json.dumps(results), attack, cid),
+            "UPDATE conjectures SET status='survived', level=5, levels_json=?, attack_prompt=? WHERE id=?",
+            (json.dumps(results), attack, cid),
         )
-    return {"status": "survived", "level": 5, "coins": coins, "reason": None}
+    return {"status": "survived", "level": 5, "reason": None}
 
 
 # ── FastAPI ───────────────────────────────────────────────────────────
-
 @asynccontextmanager
 async def lifespan(app):
     with db() as conn:
@@ -285,12 +213,10 @@ async def lifespan(app):
 app = FastAPI(title="REFUTE", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-_tasks: set[asyncio.Task] = set()
-
 
 class Submit(BaseModel):
     text: str
-    miner: str = "anon"
+    source: str = "manual"
 
 
 @app.post("/submit")
@@ -298,60 +224,22 @@ async def submit(req: Submit):
     text = req.text.strip()
     if not text:
         raise HTTPException(400, "empty")
-    if len(text) > 2000:
-        raise HTTPException(400, "max 2000 chars")
-
     now = datetime.now(timezone.utc).isoformat()
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO conjectures (text, miner, status, created_at) VALUES (?, ?, 'processing', ?)",
-            (text, req.miner, now),
+            "INSERT INTO conjectures (text, source, status, created_at) VALUES (?, ?, 'processing', ?)",
+            (text, req.source, now),
         )
         cid = cur.lastrowid
-        # Ensure miner exists
-        conn.execute(
-            "INSERT OR IGNORE INTO miners (name) VALUES (?)", (req.miner,)
-        )
-        conn.execute(
-            "UPDATE miners SET submissions = submissions + 1 WHERE name = ?", (req.miner,)
-        )
-
-    # Run pipeline
     result = await run(cid, text)
-
-    # Update miner stats
-    coins = result.get("coins", 0)
-    with db() as conn:
-        conn.execute(
-            "UPDATE miners SET total_coins = total_coins + ?, best_level = MAX(best_level, ?) WHERE name = ?",
-            (coins, result.get("level", 0), req.miner),
-        )
-        if result["status"] == "survived":
-            conn.execute("UPDATE miners SET survived = survived + 1 WHERE name = ?", (req.miner,))
-
-    return {
-        "id": cid,
-        "status": result["status"],
-        "level": result["level"],
-        "coins": coins,
-        "reason": result.get("reason"),
-    }
-
-
-@app.get("/leaderboard")
-async def leaderboard():
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT name, total_coins, submissions, survived, best_level FROM miners ORDER BY total_coins DESC LIMIT 50"
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return {"id": cid, **result}
 
 
 @app.get("/conjectures")
 async def conjectures():
     with db() as conn:
         rows = conn.execute(
-            "SELECT id, text, miner, status, level, coins, reason, created_at FROM conjectures ORDER BY coins DESC, id DESC LIMIT 100"
+            "SELECT id, text, source, status, level, reason, created_at FROM conjectures ORDER BY level DESC, id DESC LIMIT 200"
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -359,7 +247,7 @@ async def conjectures():
 @app.get("/conjecture/{cid}")
 async def conjecture(cid: int):
     with db() as conn:
-        row = conn.execute("SELECT * FROM conjectures WHERE id = ?", (cid,)).fetchone()
+        row = conn.execute("SELECT * FROM conjectures WHERE id=?", (cid,)).fetchone()
     if not row:
         raise HTTPException(404)
     d = dict(row)
@@ -373,18 +261,123 @@ async def stats():
         total = conn.execute("SELECT COUNT(*) FROM conjectures").fetchone()[0]
         survived = conn.execute("SELECT COUNT(*) FROM conjectures WHERE status='survived'").fetchone()[0]
         refuted = conn.execute("SELECT COUNT(*) FROM conjectures WHERE status='refuted'").fetchone()[0]
-        miners = conn.execute("SELECT COUNT(*) FROM miners").fetchone()[0]
-        coins = conn.execute("SELECT SUM(total_coins) FROM miners").fetchone()[0] or 0
-    return {
-        "total_conjectures": total,
-        "survived": survived,
-        "refuted": refuted,
-        "survival_rate": f"{survived/total*100:.1f}%" if total > 0 else "0%",
-        "miners": miners,
-        "total_coins_mined": coins,
-    }
+        processing = conn.execute("SELECT COUNT(*) FROM conjectures WHERE status='processing'").fetchone()[0]
+    return {"total": total, "survived": survived, "refuted": refuted, "processing": processing,
+            "survival_rate": f"{survived/total*100:.1f}%" if total else "0%"}
+
+
+# ── UI (single page, no Next.js needed) ──────────────────────────────
+@app.get("/", response_class=HTMLResponse)
+async def ui():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>REFUTE</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#0a0a0a;color:#e0e0e0;font-family:'JetBrains Mono',monospace;padding:2rem;max-width:900px;margin:0 auto}
+  h1{font-size:3rem;font-weight:900;letter-spacing:0.1em;text-align:center;margin-bottom:0.5rem}
+  .sub{text-align:center;color:#666;font-size:0.8rem;margin-bottom:2rem}
+  .stats{display:flex;gap:2rem;justify-content:center;margin-bottom:2rem;font-size:0.85rem}
+  .stat{text-align:center}.stat b{display:block;font-size:1.5rem}
+  .survived b{color:#22c55e} .refuted b{color:#ef4444}
+  form{margin-bottom:2rem}
+  textarea{width:100%;background:#111;border:1px solid #333;color:#fff;padding:0.75rem;font-family:inherit;font-size:0.85rem;resize:vertical;min-height:80px}
+  textarea:focus{outline:none;border-color:#555}
+  button{width:100%;padding:0.75rem;background:#fff;color:#000;border:none;font-family:inherit;font-weight:700;font-size:0.85rem;cursor:pointer;letter-spacing:0.1em;margin-top:0.5rem}
+  button:hover{background:#ccc}
+  button:disabled{opacity:0.3;cursor:not-allowed}
+  .row{border:1px solid #1a1a1a;padding:0.75rem;margin-bottom:0.25rem;display:flex;gap:1rem;align-items:flex-start;font-size:0.8rem}
+  .row:hover{border-color:#333}
+  .badge{font-weight:700;font-size:0.7rem;padding:2px 6px;flex-shrink:0;min-width:70px;text-align:center}
+  .badge-survived{color:#22c55e;border:1px solid #22c55e}
+  .badge-refuted{color:#ef4444;border:1px solid #333}
+  .badge-processing{color:#eab308;border:1px solid #333}
+  .lvl{color:#666;flex-shrink:0;width:20px;text-align:center}
+  .txt{flex:1;color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .reason{color:#666;font-size:0.7rem;margin-top:4px;white-space:normal}
+  .src{color:#444;font-size:0.7rem;flex-shrink:0}
+  #result{margin:1rem 0;padding:0.75rem;font-size:0.85rem;display:none}
+  .r-survived{background:#22c55e11;border:1px solid #22c55e;color:#22c55e}
+  .r-refuted{background:#ef444411;border:1px solid #ef4444;color:#ef4444}
+  .section{font-size:0.7rem;color:#444;letter-spacing:0.2em;text-transform:uppercase;margin:1.5rem 0 0.5rem;font-weight:700}
+</style>
+</head>
+<body>
+<h1>REFUTE</h1>
+<p class="sub">submit a conjecture. we'll try to break it.</p>
+
+<div class="stats" id="stats"></div>
+
+<form id="form">
+  <textarea id="text" placeholder="State your conjecture..." required></textarea>
+  <button type="submit" id="btn">SUBMIT</button>
+</form>
+<div id="result"></div>
+
+<div class="section">Ledger</div>
+<div id="ledger"></div>
+
+<script>
+async function load() {
+  const [stats, rows] = await Promise.all([
+    fetch('/stats').then(r=>r.json()),
+    fetch('/conjectures').then(r=>r.json())
+  ]);
+  document.getElementById('stats').innerHTML = `
+    <div class="stat"><b>${stats.total}</b>total</div>
+    <div class="stat survived"><b>${stats.survived}</b>survived</div>
+    <div class="stat refuted"><b>${stats.refuted}</b>refuted</div>
+    <div class="stat"><b>${stats.survival_rate}</b>rate</div>
+  `;
+  document.getElementById('ledger').innerHTML = rows.map(r => `
+    <div class="row">
+      <span class="lvl">L${r.level}</span>
+      <span class="badge badge-${r.status}">${r.status.toUpperCase()}</span>
+      <div style="flex:1;min-width:0">
+        <div class="txt">${esc(r.text)}</div>
+        ${r.reason ? '<div class="reason">' + esc(r.reason.slice(0,120)) + '</div>' : ''}
+      </div>
+      <span class="src">${r.source}</span>
+    </div>
+  `).join('');
+}
+function esc(s){return s?s.replace(/&/g,'&amp;').replace(/</g,'&lt;'):''}
+
+document.getElementById('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById('btn');
+  const res = document.getElementById('result');
+  const text = document.getElementById('text').value.trim();
+  if(!text) return;
+  btn.disabled = true; btn.textContent = 'PROCESSING...';
+  res.style.display = 'none';
+  try {
+    const r = await fetch('/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text, source:'manual'})});
+    const d = await r.json();
+    res.style.display = 'block';
+    res.className = d.status === 'survived' ? 'r-survived' : 'r-refuted';
+    res.textContent = d.status === 'survived'
+      ? `SURVIVED all 5 levels!`
+      : `REFUTED at L${d.level}: ${d.reason || ''}`;
+    document.getElementById('text').value = '';
+    load();
+  } catch(err) { res.style.display='block'; res.className='r-refuted'; res.textContent=err.message; }
+  btn.disabled = false; btn.textContent = 'SUBMIT';
+};
+
+load(); setInterval(load, 10000);
+</script>
+</body>
+</html>"""
 
 
 if __name__ == "__main__":
     import uvicorn
+    print(f"\n  REFUTE — Local Conjecture Ledger")
+    print(f"  Model: {OLLAMA_MODEL}")
+    print(f"  UI: http://localhost:8000")
+    print(f"  Submit: curl -X POST localhost:8000/submit -d '{{\"text\": \"...\"}}'")
+    print()
     uvicorn.run(app, host="0.0.0.0", port=8000)
